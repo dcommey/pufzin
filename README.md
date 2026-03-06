@@ -4,10 +4,18 @@ PUFZIN is a framework that combines Physical Unclonable Functions (PUFs) and Zer
 
 ## Features
 - PUF-based device authentication
+- Simulated PUF thresholding with configurable `(m, n, tau)` parameters
 - Zero-knowledge proof verification
 - Privacy-preserving transactions
 - Proof caching for performance optimization
 - Scalability testing support
+
+## Benchmark Notes
+- The manuscript's reported PUF study is based on a simulated PUF model rather than silicon measurements.
+- The current prototype uses field-element inputs and a thresholded acceptance rule with default parameters `(254, 254, 40)` in the simulator.
+- In the experiment harness, `ProofGenTime` should be interpreted as an amortized proving cost. If a cached proof is reused for the same device/challenge pair, rounded values can appear as `0.0 ms`.
+- `AuthLatency` in the scripts is the end-to-end latency of the `authenticate` transaction on local Ganache, not a pairing-only benchmark.
+- The published benchmark figures were produced on Ubuntu 22.04; macOS is suitable for code inspection and light validation, but should not be treated as a drop-in replacement for the original performance environment.
 
 ## Requirements
 - Node.js v16+

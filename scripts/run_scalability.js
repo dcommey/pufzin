@@ -3,11 +3,10 @@
 const DeviceVerifier = artifacts.require("DeviceVerifier");
 const DeviceRegistry = artifacts.require("DeviceRegistry");
 const ProofGenerator = require('../scripts/generate-proof');
+const PUFSimulator = require('../utils/PUFSimulator');
 const fs = require('fs');
 const path = require('path');
 const { performance } = require('perf_hooks');
-const circomlibjs = require('circomlibjs');
-const crypto = require('crypto');
 
 module.exports = async function(callback) {
     try {
@@ -15,7 +14,7 @@ module.exports = async function(callback) {
         let verifier;
         let registry;
         let proofGenerator;
-        let poseidon;
+        let pufSimulator;
 
         // Experiment parameters
         const deviceCounts = [10, 50, 100];
@@ -27,7 +26,12 @@ module.exports = async function(callback) {
         verifier = await DeviceVerifier.new();
         registry = await DeviceRegistry.new(accounts[0], verifier.address);
         proofGenerator = new ProofGenerator();
-        poseidon = await circomlibjs.buildPoseidon();
+        pufSimulator = new PUFSimulator(undefined, {
+            challengeBits: 254,
+            responseBits: 254,
+            tau: 40
+        });
+        await pufSimulator.initialize();
         await proofGenerator.setup();
 
         // Ensure results directory exists
@@ -37,7 +41,7 @@ module.exports = async function(callback) {
 
         // Initialize results file
         fs.writeFileSync(resultsFile, 
-            'Timestamp,DeviceCount,BatchSize,BatchNumber,TotalTime,SuccessfulProofs,FailedProofs,AverageProofTime,AverageVerifyTime,TotalGasUsed\n'
+            'Timestamp,DeviceCount,BatchSize,BatchNumber,TotalTime,SuccessfulProofs,FailedProofs,AverageProofTime,AverageAuthLatency,TotalGasUsed,PerDeviceDelay,PerDeviceGas\n'
         );
 
         // Helper function to properly format deviceId
@@ -48,29 +52,6 @@ module.exports = async function(callback) {
             hexString = hexString.padStart(64, '0');
             // Return '0x' prefixed hex string
             return '0x' + hexString;
-        };
-
-        // Helper function to generate device input with proper formatting
-        const generateDeviceInput = () => {
-            // Generate random 16-byte deviceId and 32-byte challenge and response
-            const deviceId = '0x' + crypto.randomBytes(16).toString('hex'); // 16 bytes for deviceId
-            const challenge = '0x' + crypto.randomBytes(32).toString('hex'); // 32 bytes
-            const response = '0x' + crypto.randomBytes(32).toString('hex'); // 32 bytes
-
-            // Calculate expected hash
-            const hash = poseidon.F.toString(
-                poseidon([
-                    BigInt(response),
-                    BigInt(challenge)
-                ])
-            );
-
-            return {
-                deviceId,
-                challenge,
-                response,
-                expectedHash: hash
-            };
         };
 
         // Helper function to process single device
@@ -88,7 +69,7 @@ module.exports = async function(callback) {
                 await registry.registerDevice(
                     deviceIdBytes32,
                     web3.utils.keccak256("test-pubkey"),
-                    "0x00",
+                    pufSimulator.generateHelperData(input.deviceId, input.challenge),
                     { from: accounts[0] }
                 );
 
@@ -104,7 +85,7 @@ module.exports = async function(callback) {
 
                 const publicSignals = proofResult.publicSignals;
 
-                // Verify proof
+                // Measure end-to-end authentication transaction latency on Ganache.
                 const verifyStart = performance.now();
                 const tx = await registry.authenticate(
                     deviceIdBytes32,
@@ -155,8 +136,12 @@ module.exports = async function(callback) {
                     
                     console.log(`    Processing batch ${batchNumber}/${totalBatches}`);
 
-                    // Generate inputs for batch
-                    const inputs = Array(currentBatchSize).fill(null).map(() => generateDeviceInput());
+                    // Generate inputs for batch.
+                    const inputs = [];
+                    for (let j = 0; j < currentBatchSize; j++) {
+                        const deviceId = pufSimulator.generateDeviceId();
+                        inputs.push(await pufSimulator.generateCircuitInput(deviceId, 0));
+                    }
                     
                     // Process devices sequentially within batch
                     const results = [];
@@ -177,19 +162,23 @@ module.exports = async function(callback) {
                     totalFailed += failed;
 
                     const successfulResults = results.filter(r => r.success);
-                    if (successfulResults.length > 0) {
-                        totalGasUsed += successfulResults.reduce((sum, r) => sum + r.gasUsed, 0);
-                        totalProofTime += successfulResults.reduce((sum, r) => sum + r.proofTime, 0);
-                        totalVerifyTime += successfulResults.reduce((sum, r) => sum + r.verifyTime, 0);
-                    }
+                    const batchGasUsed = successfulResults.reduce((sum, r) => sum + r.gasUsed, 0);
+                    const batchProofTime = successfulResults.reduce((sum, r) => sum + r.proofTime, 0);
+                    const batchVerifyTime = successfulResults.reduce((sum, r) => sum + r.verifyTime, 0);
+
+                    totalGasUsed += batchGasUsed;
+                    totalProofTime += batchProofTime;
+                    totalVerifyTime += batchVerifyTime;
 
                     const batchTime = performance.now() - batchStartTime;
+                    const perDeviceDelay = successful ? batchTime / successful : 0;
+                    const perDeviceGas = successful ? batchGasUsed / successful : 0;
                     
                     // Log batch results
                     fs.appendFileSync(resultsFile,
                         `${new Date().toISOString()},${deviceCount},${batchSize},${batchNumber},${batchTime},` +
-                        `${successful},${failed},${successful ? totalProofTime/successful : 0},` +
-                        `${successful ? totalVerifyTime/successful : 0},${totalGasUsed}\n`
+                        `${successful},${failed},${successful ? batchProofTime/successful : 0},` +
+                        `${successful ? batchVerifyTime/successful : 0},${batchGasUsed},${perDeviceDelay},${perDeviceGas}\n`
                     );
 
                     console.log(`    Batch ${batchNumber} completed: ${successful} successful, ${failed} failed`);

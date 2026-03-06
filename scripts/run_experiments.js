@@ -3,11 +3,10 @@
 const DeviceVerifier = artifacts.require("DeviceVerifier");
 const DeviceRegistry = artifacts.require("DeviceRegistry");
 const ProofGenerator = require('../scripts/generate-proof');
+const PUFSimulator = require('../utils/PUFSimulator');
 const fs = require('fs');
 const path = require('path');
 const { performance } = require('perf_hooks');
-const circomlibjs = require('circomlibjs');
-const crypto = require('crypto');
 
 class ProofCache {
     constructor(timeoutMs = 300000) { // 5-minute cache timeout
@@ -48,7 +47,7 @@ module.exports = async function(callback) {
         let verifier;
         let registry;
         let proofGenerator;
-        let poseidon;
+        let pufSimulator;
 
         // Experiment parameters
         const deviceCount = 10;  // Number of devices per noise level
@@ -65,7 +64,12 @@ module.exports = async function(callback) {
         verifier = await DeviceVerifier.new();
         registry = await DeviceRegistry.new(accounts[0], verifier.address);
         proofGenerator = new ProofGenerator();
-        poseidon = await circomlibjs.buildPoseidon();
+        pufSimulator = new PUFSimulator(undefined, {
+            challengeBits: 254,
+            responseBits: 254,
+            tau: 40
+        });
+        await pufSimulator.initialize();
         await proofGenerator.setup();
 
         // Initialize proof cache
@@ -78,42 +82,19 @@ module.exports = async function(callback) {
 
         // Initialize results files with headers
         fs.writeFileSync(resultsFiles.performance,
-            'Timestamp,DeviceID,NoiseLevel,ProofGenTime,VerifyTime,GasUsed,TotalTime\n');
+            'Timestamp,DeviceID,NoiseLevel,ProofGenTime,AuthLatency,GasUsed,TotalTime,ProofMode,ResponseDistance,ThresholdAccepted\n');
         fs.writeFileSync(resultsFiles.reliability,
-            'Timestamp,DeviceID,NoiseLevel,Success,ErrorType\n');
+            'Timestamp,DeviceID,NoiseLevel,Success,ErrorType,ResponseDistance,ThresholdAccepted\n');
         fs.writeFileSync(resultsFiles.memory,
             'Timestamp,DeviceID,HeapUsed,HeapTotal,External,ArrayBuffers\n');
         fs.writeFileSync(resultsFiles.transactions,
-            'Timestamp,DeviceID,NoiseLevel,TransactionTime,ProofTime,EncryptionTime,GasUsed\n');
+            'Timestamp,DeviceID,NoiseLevel,TransactionTime,ProofTime,EncryptionTime,GasUsed,ResponseDistance,ThresholdAccepted\n');
 
         // Helper function to properly format deviceId
         const formatDeviceId = (deviceId) => {
             let hexString = deviceId.startsWith('0x') ? deviceId.slice(2) : deviceId;
             hexString = hexString.padStart(64, '0');
             return '0x' + hexString;
-        };
-
-        // Helper function to generate device input
-        const generateDeviceInput = () => {
-            const deviceId = '0x' + crypto.randomBytes(16).toString('hex');
-            const challenge = '0x' + crypto.randomBytes(32).toString('hex');
-            const response = '0x' + crypto.randomBytes(32).toString('hex');
-
-            return { deviceId, challenge, response };
-        };
-
-        // Helper function to add noise to response
-        const addNoiseToResponse = (response, noiseLevel) => {
-            const responseBigInt = BigInt(response);
-            const responseBits = responseBigInt.toString(2).split('');
-            const numBitsToFlip = Math.floor(responseBits.length * noiseLevel);
-
-            for (let i = 0; i < numBitsToFlip; i++) {
-                const index = Math.floor(Math.random() * responseBits.length);
-                responseBits[index] = responseBits[index] === '0' ? '1' : '0';
-            }
-
-            return '0x' + BigInt('0b' + responseBits.join('')).toString(16);
         };
 
         // Function to simulate encrypted data
@@ -137,12 +118,16 @@ module.exports = async function(callback) {
             for (let i = 0; i < deviceCount; i++) {
                 try {
                     const experimentStart = performance.now();
-                    const input = generateDeviceInput();
+                    const deviceId = pufSimulator.generateDeviceId();
+                    const input = await pufSimulator.generateCircuitInput(deviceId, noiseLevel);
+                    const responseDistance = input.pufMeta.distance;
+                    const thresholdAccepted = input.pufMeta.thresholdAccepted;
 
                     // Try to get proof from cache
                     let cacheEntry = proofCache.get(input.deviceId, input.challenge);
                     let result;
                     let proofGenTime = 0;
+                    let proofMode = 'fresh';
 
                     if (cacheEntry) {
                         // Proof is cached
@@ -150,22 +135,15 @@ module.exports = async function(callback) {
                             proof: cacheEntry.proof,
                             publicSignals: cacheEntry.publicSignals
                         };
+                        proofMode = 'cache_hit';
                     } else {
-                        // Add noise if specified
-                        if (noiseLevel > 0) {
-                            input.response = addNoiseToResponse(input.response, noiseLevel);
-                        }
-
-                        // Calculate expected hash
-                        const hash = poseidon.F.toString(
-                            poseidon([
-                                BigInt(input.response),
-                                BigInt(input.challenge)
-                            ])
-                        );
-                        input.expectedHash = hash;
-
                         console.log(`Processing device ${i + 1}/${deviceCount} with noise level ${noiseLevel}`);
+
+                        if (!thresholdAccepted) {
+                            fs.appendFileSync(resultsFiles.reliability,
+                                `${new Date().toISOString()},${input.deviceId},${noiseLevel},false,threshold_reject,${responseDistance},false\n`);
+                            continue;
+                        }
 
                         // Generate proof and measure time
                         const proofStartTime = performance.now();
@@ -181,7 +159,7 @@ module.exports = async function(callback) {
                     await registry.registerDevice(
                         deviceIdBytes32,
                         web3.utils.keccak256("test-pubkey"),
-                        "0x00",
+                        pufSimulator.generateHelperData(input.deviceId, input.challenge),
                         { from: accounts[0] }
                     );
 
@@ -195,7 +173,7 @@ module.exports = async function(callback) {
                         c: [result.proof.pi_c[0], result.proof.pi_c[1]]
                     };
 
-                    // Verify proof and measure time
+                    // Measure end-to-end authentication transaction latency on Ganache.
                     const verifyStartTime = performance.now();
                     const tx = await registry.authenticate(
                         deviceIdBytes32,
@@ -205,7 +183,7 @@ module.exports = async function(callback) {
                         result.publicSignals,
                         { from: accounts[0] }
                     );
-                    const verifyTime = performance.now() - verifyStartTime;
+                    const authLatency = performance.now() - verifyStartTime;
 
                     // Get authentication result
                     const authEvent = tx.logs.find(log => log.event === 'AuthenticationAttempt');
@@ -234,18 +212,18 @@ module.exports = async function(callback) {
                     // Log transaction results
                     fs.appendFileSync(resultsFiles.transactions,
                         `${new Date().toISOString()},${input.deviceId},${noiseLevel},${txTime},` +
-                        `${proofGenTime},${encryptTime},${txResult.receipt.gasUsed}\n`);
+                        `${proofGenTime},${encryptTime},${txResult.receipt.gasUsed},${responseDistance},${thresholdAccepted}\n`);
 
                     // Calculate total time
                     const totalTime = performance.now() - experimentStart;
 
                     // Log performance results
                     fs.appendFileSync(resultsFiles.performance,
-                        `${new Date().toISOString()},${input.deviceId},${noiseLevel},${proofGenTime},${verifyTime},${tx.receipt.gasUsed},${totalTime}\n`);
+                        `${new Date().toISOString()},${input.deviceId},${noiseLevel},${proofGenTime},${authLatency},${tx.receipt.gasUsed},${totalTime},${proofMode},${responseDistance},${thresholdAccepted}\n`);
 
                     // Log reliability results
                     fs.appendFileSync(resultsFiles.reliability,
-                        `${new Date().toISOString()},${input.deviceId},${noiseLevel},${success},none\n`);
+                        `${new Date().toISOString()},${input.deviceId},${noiseLevel},${success},none,${responseDistance},${thresholdAccepted}\n`);
 
                     // Log memory usage
                     logMemoryUsage(input.deviceId);
@@ -256,7 +234,7 @@ module.exports = async function(callback) {
                 } catch (error) {
                     console.error(`Error in device ${i} with noise ${noiseLevel}:`, error.message);
                     fs.appendFileSync(resultsFiles.reliability,
-                        `${new Date().toISOString()},${i},${noiseLevel},false,${error.message}\n`);
+                        `${new Date().toISOString()},${i},${noiseLevel},false,${error.message},,false\n`);
                 }
             }
         }
